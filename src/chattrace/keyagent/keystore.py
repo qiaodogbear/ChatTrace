@@ -129,9 +129,11 @@ def load_key(account_id: str, wechat_version: str = "") -> KeyInfo:
     target = key_file(account_id, wechat_version)
     if not target.exists():
         target = _find_any_for_account(account_id)
-        if target is not None:
+        # Only warn when the caller asked for a specific version tag; the default
+        # empty tag intentionally resolves to the newest key and is not an anomaly.
+        if target is not None and wechat_version:
             print(
-                f"warning: no stored key for {account_id} tagged {wechat_version or 'unknown-version'}; "
+                f"warning: no stored key for {account_id} tagged {wechat_version}; "
                 f"falling back to newest key file {target.name}",
                 file=sys.stderr,
             )

@@ -202,8 +202,20 @@ def account_decrypt_state(account: Account | None) -> dict:
 
 
 def _db_for_account(account: Account) -> DatabaseService | None:
+    """Return the read-only DB service only when every output is manifest-fresh."""
     out = config.account_decrypted_dir(account.account_id)
     if not any(out.rglob("*.db")):
+        return None
+    key = b""
+    try:
+        key = keystore.load_key(account.account_id).password
+    except Exception:
+        key = b""
+    try:
+        status = DecryptService(account.account_dir / "db_storage", key, out).status()
+    except Exception:
+        return None
+    if status.get("error") or status["total"] <= 0 or status["ready"] < status["total"]:
         return None
     return DatabaseService(account.account_id, out)
 
@@ -720,6 +732,8 @@ class ChatTraceHandler(BaseHTTPRequestHandler):
             info = keystore.load_key(account.account_id)
             out = config.account_decrypted_dir(account.account_id)
             svc = DecryptService(account.account_dir / "db_storage", info.password, out)
+            for name in svc.status().get("wal_pending") or []:
+                task.add_log(f"⚠ {name}-wal 非空：未 checkpoint 的消息可能缺失，建议先托盘退出微信")
             try:
                 from ..keyagent.verify import test_key_against_db
 
@@ -733,7 +747,7 @@ class ChatTraceHandler(BaseHTTPRequestHandler):
                          "skip": f"= {name} 已就绪", "fail": f"✗ {name}: {detail}"}[phase]
                     ),
                 )
-            except DecryptError as exc:
+            except (DecryptError, OSError) as exc:
                 task.add_log(f"✗ {exc}")
                 raise RuntimeError(f"解密失败：{exc}") from exc
             task.add_log(f"完成：{report.decrypted} 解密 / {report.skipped} 已就绪 / "
@@ -762,7 +776,9 @@ class ChatTraceHandler(BaseHTTPRequestHandler):
             return {"error": f"unsupported format {fmt}"}
 
         def run(task: Task) -> dict:
-            db = DatabaseService(account.account_id, config.account_decrypted_dir(account.account_id))
+            db = _db_for_account(account)
+            if db is None:
+                raise RuntimeError("databases not decrypted yet or stale; decrypt first")
             total = db.count_messages(username) or 0
             media_svc = None
             if include_media:

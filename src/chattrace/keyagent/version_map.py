@@ -31,10 +31,13 @@ def save_anchor_cache(anchors: list[AnchorSet]) -> None:
     if path.exists():
         try:
             old = json.loads(path.read_text(encoding="utf-8"))
-            for item in old.get("anchors", []):
-                if isinstance(item, dict) and item.get("wechat_version"):
-                    existing[item["wechat_version"]] = item
-        except (OSError, ValueError, AttributeError):
+            raw = old.get("anchors") if isinstance(old, dict) else None
+            if isinstance(raw, list):
+                for item in raw:
+                    if (isinstance(item, dict) and isinstance(item.get("wechat_version"), str)
+                            and item["wechat_version"]):
+                        existing[item["wechat_version"]] = item
+        except (OSError, ValueError, AttributeError, TypeError):
             existing = {}
     for a in anchors:
         existing[a.wechat_version] = {

@@ -14,7 +14,8 @@ Hardening (local fork of ChatTrace 0.5.1):
   ``Msg_*`` presence for message shards), and only then ``os.replace`` onto the final
   path; a failed validation never leaves a bad output behind;
 - a sidecar manifest ``<name>.db.meta.json`` stores the key fingerprint and the source's
-  size + mtime_ns; incremental freshness is judged from that manifest, not raw mtimes;
+  size + mtime_ns (captured BEFORE decrypting, re-checked before publishing);
+  incremental freshness is judged from that manifest, not raw mtimes;
 - non-empty ``-wal`` side files are reported as ``wal_pending`` (never merged).
 """
 from __future__ import annotations
@@ -28,7 +29,7 @@ import sqlite3
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable
 
 from Cryptodome.Cipher import AES
 
@@ -45,8 +46,6 @@ _KEY_FP_LABEL = b"chattrace-key-fp-v1"
 
 ProgressCallback = Callable[[str, str, str], None]  # (phase, db_name, detail)
 
-# Role precedence for ordering the discovered DB list (contact/session first, then
-# message shards by numeric suffix, then auxiliary message DBs last).
 _ROLE_RANK = {"contact": 0, "session": 1, "message": 2, "message_resource": 3}
 _NUM_RE = re.compile(r"(\d+)")
 
@@ -106,9 +105,9 @@ def _source_stamp(src: Path) -> tuple[int, int]:
     return int(st.st_size), int(st.st_mtime_ns)
 
 
-def _write_manifest(src: Path, dst: Path, master_key: bytes) -> None:
-    size, mtime_ns = _source_stamp(src)
-    payload = {
+def _manifest_payload(master_key: bytes, stamp: tuple[int, int]) -> dict:
+    size, mtime_ns = stamp
+    return {
         "schema": MANIFEST_SCHEMA,
         "key_fp": key_fingerprint(master_key),
         "source_size": size,
@@ -116,18 +115,21 @@ def _write_manifest(src: Path, dst: Path, master_key: bytes) -> None:
         "decryptor_version": __version__,
         "verified": True,
     }
-    target = manifest_path_for(dst)
-    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".meta-", suffix=".tmp")
+
+
+def _write_json_tmp(target_dir: Path, prefix: str, payload: dict) -> Path:
+    """Write JSON to a temp file in target_dir; return its path (never raises after leak)."""
+    fd, tmp = tempfile.mkstemp(dir=str(target_dir), prefix=prefix, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False)
-        os.replace(tmp, target)
-    finally:
-        if Path(tmp).exists():
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return Path(tmp)
 
 
 def _read_manifest(dst: Path) -> dict | None:
@@ -141,18 +143,23 @@ def _read_manifest(dst: Path) -> dict | None:
 def decrypt_file(src: Path, dst: Path, master_key: bytes) -> None:
     """Stream-decrypt src into tmp, validate it, then atomically replace dst.
 
-    On any failure the tmp file is removed and a pre-existing dst is left untouched.
+    The source stamp is captured BEFORE reading; if the source changes while decrypting
+    or validating, the tmp file is discarded and DecryptError is raised. The manifest is
+    prepared before the final replace, so a manifest-write failure cannot leave a
+    published output whose manifest is stale/missing because of a later write error.
+    On any failure the pre-existing dst is left untouched.
     """
+    stamp_before = _source_stamp(src)
     key = enc_key_for(src, master_key)
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=str(dst.parent), prefix=".dec-", suffix=".tmp")
+    tmp = Path(tmp_path)
+    manifest_tmp: Path | None = None
     try:
         with os.fdopen(fd, "wb") as f_out, open(src, "rb") as f_in:
             header = f_in.read(PAGE)
             if len(header) < PAGE:
                 raise DecryptError(f"source too small to be a SQLCipher page: {src}")
-            # first page: [16B salt][4000B ciphertext][80B reserve]; page key derived
-            # from the salt. Non-first pages have no salt, only ciphertext + reserve.
             f_out.write(SQLITE_MAGIC)
             f_out.write(_decrypt_page(header[16:], key))
             f_out.write(header[-RESERVE:])
@@ -164,52 +171,73 @@ def decrypt_file(src: Path, dst: Path, master_key: bytes) -> None:
                     raise DecryptError(f"truncated page in {src}")
                 f_out.write(_decrypt_page(page, key))
                 f_out.write(page[-RESERVE:])
+        if _source_stamp(src) != stamp_before:
+            raise DecryptError(f"source changed while decrypting: {src.name}")
         # Validate BEFORE publishing: bad-key output must never replace a good dst.
-        smoke_test(Path(tmp_path))
+        smoke_test(tmp)
+        if _source_stamp(src) != stamp_before:
+            raise DecryptError(f"source changed while validating: {src.name}")
+        manifest_tmp = _write_json_tmp(dst.parent, ".meta-", _manifest_payload(master_key, stamp_before))
         os.replace(tmp_path, dst)
-    except BaseException:
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+            os.replace(manifest_tmp, manifest_path_for(dst))
+        except BaseException:
+            # Publish of manifest failed after dst was replaced: drop any old manifest so
+            # the new dst can never be mis-classified as fresh.
+            try:
+                manifest_path_for(dst).unlink()
+            except OSError:
+                pass
+            raise
+        manifest_tmp = None
+    except BaseException:
+        for leftover in (tmp_path, manifest_tmp):
+            if leftover is None:
+                continue
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
         raise
-    _write_manifest(src, dst, master_key)
 
 
 def smoke_test(db_path: Path) -> int:
     """Validate a decrypted SQLite DB and return its sqlite_master object count.
 
-    Raises DecryptError when quick_check is not ``ok``, the schema is empty, or a
-    message shard has no ``Msg_*`` table (typical of wrong-key plaintext).
+    Raises DecryptError when PRAGMA quick_check is not ``ok``, the schema is empty, or a
+    message-directory DB has no ``Msg_*`` table (typical of wrong-key plaintext). Any
+    exception from sqlite3 (including UnicodeDecodeError on corrupted error text) is
+    wrapped as DecryptError so one bad DB never aborts the whole decrypt batch.
     """
     try:
         con = sqlite3.connect(sqlite_ro_uri(db_path), uri=True)
-        # corrupted/wrong-key pages can hold arbitrary bytes in error strings
         con.text_factory = lambda b: b.decode("utf-8", "replace")
-    except sqlite3.Error as exc:
+    except Exception as exc:
         raise DecryptError(f"decrypted DB failed smoke test: {db_path.name}: {exc}") from exc
     try:
-        try:
-            check = con.execute("PRAGMA quick_check").fetchone()
-            if not check or str(check[0]).strip().lower() != "ok":
-                raise DecryptError(
-                    f"decrypted DB failed quick_check: {db_path.name}: {check[0] if check else 'no result'}"
-                )
-            row = con.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
-            count = int(row[0]) if row else 0
-            if count <= 0:
-                raise DecryptError(f"decrypted DB has an empty schema: {db_path.name}")
-            if db_path.parent.name == "message":
-                has_msg = con.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name LIKE 'Msg_%' LIMIT 1"
-                ).fetchone()
-                if not has_msg:
-                    raise DecryptError(f"message DB has no Msg_* table: {db_path.name}")
-        except sqlite3.Error as exc:
-            raise DecryptError(f"decrypted DB failed smoke test: {db_path.name}: {exc}") from exc
+        check = con.execute("PRAGMA quick_check").fetchone()
+        if not check or str(check[0]).strip().lower() != "ok":
+            raise DecryptError(f"decrypted DB failed quick_check: {db_path.name}: {check[0] if check else 'no result'}")
+        row = con.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        count = int(row[0]) if row else 0
+        if count <= 0:
+            raise DecryptError(f"decrypted DB has an empty schema: {db_path.name}")
+        if db_path.parent.name.lower() == "message":
+            has_msg = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name LIKE 'Msg_%' LIMIT 1"
+            ).fetchone()
+            if not has_msg:
+                raise DecryptError(f"message DB has no Msg_* table: {db_path.name}")
         return count
+    except DecryptError:
+        raise
+    except Exception as exc:  # sqlite3.Error, UnicodeDecodeError, ValueError, ...
+        raise DecryptError(f"decrypted DB failed smoke test: {db_path.name}: {exc}") from exc
     finally:
-        con.close()
+        try:
+            con.close()
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -244,10 +272,14 @@ def plan_decrypt(
     root = Path(db_storage_root)
     for src in src_dbs:
         dst = out_db_storage / src.relative_to(root)
+        try:
+            size, mtime_ns = _source_stamp(src)
+        except OSError:
+            items.append(DecryptPlanItem(src=src, dst=dst, stale=True, size=0))
+            continue
         stale = True
         try:
-            if dst.exists() and dst.stat().st_size == src.stat().st_size:
-                size, mtime_ns = _source_stamp(src)
+            if dst.exists() and dst.stat().st_size == size:
                 man = _read_manifest(dst)
                 if (
                     man is not None
@@ -255,12 +287,13 @@ def plan_decrypt(
                     and man.get("verified") is True
                     and man.get("source_size") == size
                     and man.get("source_mtime_ns") == mtime_ns
+                    and man.get("decryptor_version") == __version__
                     and (key_fp is None or man.get("key_fp") == key_fp)
                 ):
                     stale = False
         except OSError:
             stale = True
-        items.append(DecryptPlanItem(src=src, dst=dst, stale=stale, size=src.stat().st_size))
+        items.append(DecryptPlanItem(src=src, dst=dst, stale=stale, size=size))
     return items
 
 
@@ -347,7 +380,7 @@ class DecryptService:
                 report.decrypted += 1
                 if progress:
                     progress("ok", name, f"{item.size / 1e6:.1f}MB")
-            except (DecryptError, OSError, sqlite3.Error) as exc:
+            except Exception as exc:  # never let one bad DB abort the batch
                 report.failed.append((name, str(exc)))
                 if progress:
                     progress("fail", name, str(exc))

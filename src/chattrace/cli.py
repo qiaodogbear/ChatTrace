@@ -247,7 +247,10 @@ def cmd_keyagent_run(args) -> int:
     # resolve anchors: version registry or auto-locate on first use
     versions = wechat_state.installed_wechat_versions()
     if exe is not None:
-        versions = [v for v in versions if v[1].parent.parent == exe.parent]
+        # same-dir (embedded / versioned dir) and parent-dir (root exe + version subdir) both pass
+        preferred = [v for v in versions if v[1].parent == exe.parent or v[1].parent.parent == exe.parent]
+        if preferred:
+            versions = preferred
     anchors: AnchorSet | None = None
     dll_path: Path | None = None
     dll_version: str | None = None
@@ -267,9 +270,10 @@ def cmd_keyagent_run(args) -> int:
     if anchors is None and unresolved is not None:
         dll_version, dll_path = unresolved
     if anchors is None and dll_path is None and args.weixin_exe:
-        dll_path = args.weixin_exe.with_name("Weixin.dll")
+        exe_path = Path(args.weixin_exe)
+        dll_path = exe_path.with_name("Weixin.dll")
         if not dll_path.exists():
-            dll_path = Path(args.weixin_exe).parent.parent / "Weixin.dll"
+            dll_path = exe_path.parent.parent / "Weixin.dll"
     if anchors is None and dll_path is not None and dll_path.exists():
         print(f"locating anchors in {dll_path} ...", file=sys.stderr)
         try:
@@ -396,7 +400,7 @@ def cmd_data_decrypt(args) -> int:
             print(f"warning: {name}-wal is non-empty — un-checkpointed messages may be missing; "
                   f"exit WeChat normally (tray) before decrypting", file=sys.stderr)
         report = svc.run(progress=progress, incremental=not args.force)
-    except DecryptError as exc:
+    except (DecryptError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 10
     print(f"\nresult: {report.decrypted} decrypted, {report.skipped} fresh, "
@@ -425,7 +429,12 @@ def _ensure_decrypted(account: Account, out_root: str | None, quiet: bool = Fals
     status = svc.status()
     wal = status.get("wal_pending") or []
     if wal and not quiet:
-        print(f"warning: {wal[0]}-wal is non-empty — un-checkpointed messages may be missing", file=sys.stderr)
+        for name in wal:
+            print(f"warning: {name}-wal is non-empty — un-checkpointed messages may be missing", file=sys.stderr)
+    if status.get("error"):
+        raise KeyagentError(10, f"cannot read account databases: {status['error']}")
+    if status["total"] <= 0:
+        raise KeyagentError(10, f"no source databases found under {account.account_dir / 'db_storage'}")
     if status["ready"] >= status["total"]:
         return out
     if info is None:
@@ -436,7 +445,7 @@ def _ensure_decrypted(account: Account, out_root: str | None, quiet: bool = Fals
         raise KeyagentError(10, f"stored key does not validate against {account.message_db.name}: {detail}")
     try:
         report = svc.run(progress=None if quiet else (lambda phase, name, detail: None))
-    except DecryptError as exc:
+    except (DecryptError, OSError) as exc:
         raise KeyagentError(10, f"decrypt failed: {exc}") from exc
     if report.failed:
         raise KeyagentError(10, f"{len(report.failed)} DB(s) failed to decrypt: "
