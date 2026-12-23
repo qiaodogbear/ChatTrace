@@ -35,6 +35,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Iterator
 
+from ..config import sqlite_ro_uri
 from .database import DatabaseService, message_base_type
 from .image_key import (
     V2_HEADER_SIZE,
@@ -437,7 +438,7 @@ class MediaService:
         mapping: dict[Path, dict[str, int]] = {}
         for db in sorted((self.decrypted_dir / "message").glob("media_*.db")):
             try:
-                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                con = sqlite3.connect(sqlite_ro_uri(db), uri=True)
                 try:
                     rows = con.execute("SELECT rowid, user_name FROM Name2Id WHERE user_name IS NOT NULL").fetchall()
                 finally:
@@ -455,7 +456,7 @@ class MediaService:
             if chat_name_id is None:
                 continue
             try:
-                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                con = sqlite3.connect(sqlite_ro_uri(db), uri=True)
                 try:
                     rows = con.execute(
                         "SELECT voice_data, create_time FROM VoiceInfo "
@@ -635,7 +636,7 @@ def _packed_from_raw(db: DatabaseService, username: str, local_id: int):
     table = db.message_table_name(username)
     for shard in db._shards_with_table(table):  # noqa: SLF001 (service-internal)
         try:
-            con = _s.connect(f"file:{shard}?mode=ro", uri=True)
+            con = _s.connect(sqlite_ro_uri(shard), uri=True)
             try:
                 row = con.execute(
                     f"SELECT packed_info_data FROM [{table}] WHERE local_id = ? LIMIT 1",

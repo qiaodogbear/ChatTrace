@@ -22,6 +22,7 @@ ERR_FRIDA = 6                # frida missing / unusable
 ERR_CLEANUP = 7              # failed to clean up spawned instance
 ERR_ACCOUNT = 8              # account dir / db not found or ambiguous
 ERR_KEY_STORE = 9            # keystore read/write failure
+ERR_DECRYPT_FAILED = 10      # decrypt / export / stored-key validation failure
 
 
 class KeyagentError(RuntimeError):
@@ -82,3 +83,8 @@ def settings_file() -> Path:
 
 def default_account_db(account_dir: Path) -> Path:
     return Path(account_dir) / DEFAULT_ACCOUNT_DB_REL
+
+
+def sqlite_ro_uri(path: str | Path) -> str:
+    """Read-only SQLite URI that survives spaces, CJK, #, ?, % and [ ] in paths."""
+    return Path(path).resolve().as_uri() + "?mode=ro"

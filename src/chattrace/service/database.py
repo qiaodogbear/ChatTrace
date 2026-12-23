@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
+from ..config import sqlite_ro_uri
 from .payload import ParsedMessage, parse_payload
 
 _CONTACT_DB_REL = Path("contact") / "contact.db"
@@ -249,7 +250,7 @@ class DatabaseService:
         db = self.decrypted_dir / rel
         if not db.exists():
             return None
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con = sqlite3.connect(sqlite_ro_uri(db), uri=True)
         con.text_factory = lambda value: value.decode("utf-8", "replace")
         return con
 
@@ -261,7 +262,7 @@ class DatabaseService:
         UTF-8 first (the default text_factory) irreversibly corrupts the data, so
         message reads always go through this raw connection.
         """
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con = sqlite3.connect(sqlite_ro_uri(db), uri=True)
         con.text_factory = bytes
         return con
 
@@ -394,7 +395,7 @@ class DatabaseService:
             return self._shard_cache[table_name]
         hits: list[Path] = []
         for db in self._message_shard_dbs():
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            con = sqlite3.connect(sqlite_ro_uri(db), uri=True)
             try:
                 if self._has_table(con, table_name):
                     hits.append(db)
@@ -506,7 +507,7 @@ class DatabaseService:
         union_cols: set[str] = set()
         per_shard: dict[Path, set[str]] = {}
         for db in shards:
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            con = sqlite3.connect(sqlite_ro_uri(db), uri=True)
             try:
                 cols = self._cols(con, table)
             finally:
@@ -577,7 +578,7 @@ class DatabaseService:
         table = self.message_table_name(username)
         total = 0
         for db in self._shards_with_table(table):
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            con = sqlite3.connect(sqlite_ro_uri(db), uri=True)
             try:
                 row = con.execute(f"SELECT COUNT(*) FROM [{table}]").fetchone()
                 total += int(row[0]) if row else 0

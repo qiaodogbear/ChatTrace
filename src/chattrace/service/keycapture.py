@@ -37,7 +37,8 @@ class CaptureService:
             versions = [v for v in versions if v[1].parent.parent == exe.parent]
         for ver, dll in versions:
             if dll.name == "Weixin.dll":
-                anchors = version_map.resolve_anchors(ver)
+                label = Path(dll).parent.name if ver == "embedded" else ver
+                anchors = version_map.resolve_anchors(label)
                 if anchors:
                     return anchors
         # fall back to any dll next to the exe
@@ -48,7 +49,7 @@ class CaptureService:
         for dll in dll_candidates:
             if dll.exists():
                 try:
-                    anchors = locate_anchors(dll)
+                    anchors = locate_anchors(dll, wechat_version=Path(dll).parent.name)
                     version_map.save_anchor_cache([anchors])
                     return anchors
                 except LocateError:
