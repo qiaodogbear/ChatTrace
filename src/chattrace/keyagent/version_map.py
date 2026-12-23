@@ -72,7 +72,12 @@ def load_anchor_cache() -> dict[str, AnchorSet]:
     except (OSError, ValueError):
         return dict(KNOWN_ANCHORS)
     out = dict(KNOWN_ANCHORS)
-    for item in payload.get("anchors", []):
+    items = payload.get("anchors") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return out
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("wechat_version"), str):
+            continue
         try:
             out[item["wechat_version"]] = AnchorSet(
                 wechat_version=item["wechat_version"],

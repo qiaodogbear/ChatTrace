@@ -427,3 +427,93 @@ def test_db_for_account_requires_fresh_manifest(tmp_path, monkeypatch):
     assert server._db_for_account(account) is not None
     manifest_path_for(out / "message" / "message_0.db").unlink()
     assert server._db_for_account(account) is None
+
+
+def test_run_continues_after_unexpected_exception(tmp_path, monkeypatch):
+    account = _make_account(tmp_path)
+    msg_dir = account.account_dir / "db_storage" / "message"
+    (msg_dir / "message_1.db").write_bytes((msg_dir / "message_0.db").read_bytes())
+    out = tmp_path / "out"
+    svc = DecryptService(account.account_dir / "db_storage", MASTER, out)
+    real_decrypt = decryptor.decrypt_file
+    calls = {"n": 0}
+    def flaky(src, dst, key):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("boom")
+        return real_decrypt(src, dst, key)
+    monkeypatch.setattr(decryptor, "decrypt_file", flaky)
+    rep = svc.run()
+    assert len(rep.failed) == 1 and rep.decrypted == 1
+
+
+def test_quick_check_non_ok_result_rejected(monkeypatch, tmp_path):
+    class _Con:
+        text_factory = None
+        def execute(self, sql, *a, **k):
+            class _R:
+                def fetchone(self_inner):
+                    return ("*** in database main ***",)
+            return _R()
+        def close(self):
+            pass
+    monkeypatch.setattr(decryptor.sqlite3, "connect", lambda *a, **k: _Con())
+    with pytest.raises(DecryptError) as ei:
+        smoke_test(tmp_path / "x.db")
+    assert "quick_check" in str(ei.value)
+
+
+def test_load_anchor_cache_tolerates_malformed_shapes(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "la"))
+    p = version_map.anchor_cache_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    for payload in ("[]", "[1,2]", '{"anchors": 5}', '{"anchors": null}', '{"anchors": [1, null]}', '{"anchors": [{"wechat_version": ["x"]}]}'):
+        p.write_text(payload, encoding="utf-8")
+        cache = version_map.load_anchor_cache()
+        assert "4.1.12.55" in cache
+        assert version_map.resolve_anchors("4.1.12.55").entry == 0x353BC60
+
+
+def test_cli_keyagent_explicit_exe_ignores_other_install_anchors(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "la"))
+    exe, dll, acct_dir = _keyagent_fixture(tmp_path)
+    other = tmp_path / "other_install" / "1.2.3.4"
+    other.mkdir(parents=True)
+    other_dll = other / "Weixin.dll"
+    other_dll.write_bytes(b"MZ")
+    monkeypatch.setattr(cli.wechat_state, "is_weixin_running", lambda: False)
+    monkeypatch.setattr(cli.wechat_state, "installed_wechat_versions", lambda: [("1.2.3.4", other_dll)])
+    def fake_resolve(label):
+        if label == "1.2.3.4":
+            return AnchorSet(wechat_version="1.2.3.4", entry=9, mmv1_ref=9, magic_check=9)
+        return None
+    monkeypatch.setattr(cli.version_map, "resolve_anchors", fake_resolve)
+    located = {}
+    def fake_locate(dll_path, wechat_version="unknown"):
+        located["version"] = wechat_version
+        located["path"] = Path(dll_path)
+        return AnchorSet(wechat_version=wechat_version, entry=1, mmv1_ref=2, magic_check=3)
+    monkeypatch.setattr(cli, "locate_anchors", fake_locate)
+    monkeypatch.setattr(cli.version_map, "save_anchor_cache", lambda a: None)
+    key = _key(MASTER)
+    got = {}
+    def fake_capture(exe_arg, anchors, message_db, **kw):
+        got["version"] = anchors.wechat_version
+        return CaptureOutcome(key=key, stats=CaptureStats())
+    monkeypatch.setattr(cli, "capture_key", fake_capture)
+    rc = cli.main(["keyagent", "run", "--account-dir", str(acct_dir), "--weixin-exe", str(exe), "--observe-ms", "1"])
+    assert rc == 0
+    assert located == {"version": "9.9.9.9", "path": dll}
+    assert got["version"] == "9.9.9.9"
+
+
+def test_webui_db_for_account_rejects_key_mismatch(tmp_path, monkeypatch):
+    from chattrace import config
+    from chattrace.webui import server
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "la"))
+    account = _make_account(tmp_path)
+    out = config.account_decrypted_dir(account.account_id)
+    assert DecryptService(account.account_dir / "db_storage", MASTER, out).run().decrypted == 1
+    monkeypatch.setattr(server.keystore, "load_key", lambda *a, **k: _key(WRONG))
+    assert server._db_for_account(account) is None

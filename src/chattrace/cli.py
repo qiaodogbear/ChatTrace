@@ -249,7 +249,8 @@ def cmd_keyagent_run(args) -> int:
     if exe is not None:
         # same-dir (embedded / versioned dir) and parent-dir (root exe + version subdir) both pass
         preferred = [v for v in versions if v[1].parent == exe.parent or v[1].parent.parent == exe.parent]
-        if preferred:
+        if preferred or args.weixin_exe:
+            # an explicit --weixin-exe must never fall back to anchors of another installation
             versions = preferred
     anchors: AnchorSet | None = None
     dll_path: Path | None = None
