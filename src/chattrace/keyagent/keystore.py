@@ -5,6 +5,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -62,10 +63,15 @@ def _bytes_from_blob(data: bytes) -> bytes:
         ctypes.windll.kernel32.LocalFree(blob_out.pbData)
 
 
+def _safe_tag(tag: str) -> str:
+    cleaned = "".join(c if c.isalnum() or c in "-_." else "_" for c in tag)
+    return cleaned or "unknown-version"
+
+
 def key_file(account_id: str, wechat_version: str = "") -> Path:
     tag = wechat_version if wechat_version else "unknown-version"
     safe_account = "".join(c if c.isalnum() or c in "-_" else "_" for c in account_id) or "account"
-    return keys_dir() / f"{safe_account}@{tag}.keyinfo"
+    return keys_dir() / f"{safe_account}@{_safe_tag(tag)}.keyinfo"
 
 
 def _restrict_file_acls(path: Path) -> None:
@@ -123,6 +129,12 @@ def load_key(account_id: str, wechat_version: str = "") -> KeyInfo:
     target = key_file(account_id, wechat_version)
     if not target.exists():
         target = _find_any_for_account(account_id)
+        if target is not None:
+            print(
+                f"warning: no stored key for {account_id} tagged {wechat_version or 'unknown-version'}; "
+                f"falling back to newest key file {target.name}",
+                file=sys.stderr,
+            )
     if target is None:
         raise KeyagentError(ERR_KEY_STORE, f"no stored key for {account_id}")
     try:

@@ -43,7 +43,7 @@ from ..config import account_exports_dir, account_work_dir, settings_file
 from ..keyagent import keystore
 from ..keyagent.account import Account, discover_accounts
 from ..models import KeyInfo
-from ..service import DecryptService
+from ..service import DecryptError, DecryptService
 from ..service import voice as voice_service
 from ..service.database import DatabaseService, message_base_type
 from ..service.exporter import ChatExportService
@@ -720,13 +720,22 @@ class ChatTraceHandler(BaseHTTPRequestHandler):
             info = keystore.load_key(account.account_id)
             out = config.account_decrypted_dir(account.account_id)
             svc = DecryptService(account.account_dir / "db_storage", info.password, out)
-            report = svc.run(
-                incremental=not force,
-                progress=lambda phase, name, detail: task.add_log(
-                    {"decrypt": f"解密 {name} …", "ok": f"✓ {name} ({detail})",
-                     "skip": f"= {name} 已就绪", "fail": f"✗ {name}: {detail}"}[phase]
-                ),
-            )
+            try:
+                from ..keyagent.verify import test_key_against_db
+
+                ok, detail = test_key_against_db(info.password, account.message_db)
+                if not ok:
+                    raise DecryptError(f"stored key does not validate against {account.message_db.name}: {detail}")
+                report = svc.run(
+                    incremental=not force,
+                    progress=lambda phase, name, detail: task.add_log(
+                        {"decrypt": f"解密 {name} …", "ok": f"✓ {name} ({detail})",
+                         "skip": f"= {name} 已就绪", "fail": f"✗ {name}: {detail}"}[phase]
+                    ),
+                )
+            except DecryptError as exc:
+                task.add_log(f"✗ {exc}")
+                raise RuntimeError(f"解密失败：{exc}") from exc
             task.add_log(f"完成：{report.decrypted} 解密 / {report.skipped} 已就绪 / "
                          f"{len(report.failed)} 失败（共 {report.discovered} 个库）")
             if report.failed:

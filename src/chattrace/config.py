@@ -82,3 +82,8 @@ def settings_file() -> Path:
 
 def default_account_db(account_dir: Path) -> Path:
     return Path(account_dir) / DEFAULT_ACCOUNT_DB_REL
+
+
+def sqlite_ro_uri(path: str | Path) -> str:
+    """Read-only SQLite URI that survives spaces, CJK, #, ?, % and [ ] in paths."""
+    return Path(path).resolve().as_uri() + "?mode=ro"

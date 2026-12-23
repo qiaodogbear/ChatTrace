@@ -25,19 +25,26 @@ def anchor_cache_path() -> Path:
 
 
 def save_anchor_cache(anchors: list[AnchorSet]) -> None:
-    payload = {
-        "anchors": [
-            {
-                "wechat_version": a.wechat_version,
-                "entry": a.entry,
-                "mmv1_ref": a.mmv1_ref,
-                "magic_check": a.magic_check,
-                "located_at": a.located_at,
-            }
-            for a in anchors
-        ]
-    }
+    """Upsert anchors into the on-disk cache, preserving other versions' entries."""
     path = anchor_cache_path()
+    existing: dict[str, dict] = {}
+    if path.exists():
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+            for item in old.get("anchors", []):
+                if isinstance(item, dict) and item.get("wechat_version"):
+                    existing[item["wechat_version"]] = item
+        except (OSError, ValueError, AttributeError):
+            existing = {}
+    for a in anchors:
+        existing[a.wechat_version] = {
+            "wechat_version": a.wechat_version,
+            "entry": a.entry,
+            "mmv1_ref": a.mmv1_ref,
+            "magic_check": a.magic_check,
+            "located_at": a.located_at,
+        }
+    payload = {"anchors": list(existing.values())}
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".anchor-", suffix=".tmp")
     try:
         with open(fd, "w", encoding="utf-8") as fh:

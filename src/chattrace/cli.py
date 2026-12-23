@@ -21,7 +21,7 @@ from .keyagent.agent import capture_key
 from .keyagent.locate_anchors import LocateError, locate_anchors
 from .keyagent.verify import test_key_against_db
 from .models import AnchorSet
-from .service import DecryptService
+from .service import DecryptError, DecryptService
 from .service.database import DatabaseService
 from .service.exporter import ChatExportService
 
@@ -131,10 +131,11 @@ def cmd_doctor(_args) -> int:
     check("weixin-exe", exe is not None, str(exe) if exe else "not found (WeChat may not be installed)")
     versions = wechat_state.installed_wechat_versions() if exe else []
     check("weixin-versions", bool(versions), ", ".join(v for v, _ in versions) or "none")
-    for ver, dll in versions[:3]:
-        anchors = version_map.resolve_anchors(ver)
+    for ver, dll in versions:
+        label = Path(dll).parent.name if ver == "embedded" else ver
+        anchors = version_map.resolve_anchors(label)
         check(
-            f"anchors[{ver}]",
+            f"anchors[{label}]",
             anchors is not None,
             f"entry=0x{anchors.entry:X} mmv1=0x{anchors.mmv1_ref:X} magic=0x{anchors.magic_check:X}"
             if anchors
@@ -249,12 +250,22 @@ def cmd_keyagent_run(args) -> int:
         versions = [v for v in versions if v[1].parent.parent == exe.parent]
     anchors: AnchorSet | None = None
     dll_path: Path | None = None
+    dll_version: str | None = None
+    unresolved: tuple[str, Path] | None = None
     for ver, dll in versions:
         if dll.name == "Weixin.dll":
-            anchors = version_map.resolve_anchors(ver)
-            dll_path = dll
+            # upstream reports "embedded" for a DLL sitting directly beside the exe;
+            # the directory name is the real wechat version tag used by `keyagent locate`.
+            label = Path(dll).parent.name if ver == "embedded" else ver
+            anchors = version_map.resolve_anchors(label)
             if anchors:
+                dll_path = dll
+                dll_version = label
                 break
+            if unresolved is None:
+                unresolved = (label, dll)
+    if anchors is None and unresolved is not None:
+        dll_version, dll_path = unresolved
     if anchors is None and dll_path is None and args.weixin_exe:
         dll_path = args.weixin_exe.with_name("Weixin.dll")
         if not dll_path.exists():
@@ -262,7 +273,8 @@ def cmd_keyagent_run(args) -> int:
     if anchors is None and dll_path is not None and dll_path.exists():
         print(f"locating anchors in {dll_path} ...", file=sys.stderr)
         try:
-            anchors = locate_anchors(dll_path)
+            # pass the real version tag so the key/cache are not labelled "unknown"
+            anchors = locate_anchors(dll_path, wechat_version=dll_version or Path(dll_path).parent.name)
             version_map.save_anchor_cache([anchors])
         except LocateError as exc:
             raise KeyagentError(3, f"anchor auto-locate failed: {exc}") from exc
@@ -350,6 +362,9 @@ def cmd_data_status(args) -> int:
     for row in status["dbs"]:
         mark = "ok " if row["ready"] else "-- "
         print(f"    {mark}{row['name']:<45s} {row['size'] / 1e6:7.1f}MB")
+    for name in status.get("wal_pending") or []:
+        print(f"  WARN: {name}-wal is non-empty — recent messages may still be in the WAL; "
+              f"exit WeChat normally (tray) to checkpoint before decrypting")
     return ERR_OK
 
 
@@ -372,7 +387,18 @@ def cmd_data_decrypt(args) -> int:
         elif phase == "fail":
             print(f"  FAIL    {name}: {detail}", file=sys.stderr)
 
-    report = svc.run(progress=progress, incremental=not args.force)
+    ok, detail = test_key_against_db(info.password, account.message_db)
+    if not ok:
+        print(f"error: stored key does not validate against {account.message_db.name}: {detail}", file=sys.stderr)
+        return 10
+    try:
+        for name in svc.status().get("wal_pending") or []:
+            print(f"warning: {name}-wal is non-empty — un-checkpointed messages may be missing; "
+                  f"exit WeChat normally (tray) before decrypting", file=sys.stderr)
+        report = svc.run(progress=progress, incremental=not args.force)
+    except DecryptError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 10
     print(f"\nresult: {report.decrypted} decrypted, {report.skipped} fresh, "
           f"{len(report.failed)} failed of {report.discovered} DBs -> {out}")
     if report.failed:
@@ -383,16 +409,35 @@ def cmd_data_decrypt(args) -> int:
 
 
 def _ensure_decrypted(account: Account, out_root: str | None, quiet: bool = False) -> Path:
-    """Decrypt incrementally when needed; returns the decrypted tree root."""
+    """Decrypt incrementally when needed; returns the decrypted tree root.
+
+    With a stored key the readiness check also compares the key fingerprint in each
+    manifest (so a changed key marks outputs stale). Without a key, only outputs whose
+    manifest is present and verified and whose source stamp still matches are trusted.
+    """
     out = _decrypted_root(account.account_id, out_root)
-    probe = DecryptService(account.account_dir / "db_storage", b"", out)
-    status = probe.status()
+    info = None
+    try:
+        info = keystore.load_key(account.account_id)
+    except KeyagentError:
+        info = None
+    svc = DecryptService(account.account_dir / "db_storage", info.password if info else b"", out)
+    status = svc.status()
+    wal = status.get("wal_pending") or []
+    if wal and not quiet:
+        print(f"warning: {wal[0]}-wal is non-empty — un-checkpointed messages may be missing", file=sys.stderr)
     if status["ready"] >= status["total"]:
         return out
-    info = _loaded_key_for(account)
-    report = DecryptService(account.account_dir / "db_storage", info.password, out).run(
-        progress=None if quiet else (lambda phase, name, detail: None)
-    )
+    if info is None:
+        # raises KeyagentError(9) with the standard hint
+        _loaded_key_for(account)
+    ok, detail = test_key_against_db(info.password, account.message_db)
+    if not ok:
+        raise KeyagentError(10, f"stored key does not validate against {account.message_db.name}: {detail}")
+    try:
+        report = svc.run(progress=None if quiet else (lambda phase, name, detail: None))
+    except DecryptError as exc:
+        raise KeyagentError(10, f"decrypt failed: {exc}") from exc
     if report.failed:
         raise KeyagentError(10, f"{len(report.failed)} DB(s) failed to decrypt: "
                                 f"{', '.join(n for n, _ in report.failed[:5])}")

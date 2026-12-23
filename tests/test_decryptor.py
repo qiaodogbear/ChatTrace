@@ -13,6 +13,7 @@ import pytest
 from Cryptodome.Cipher import AES
 
 from chattrace.service.decryptor import (
+    DecryptError,
     DecryptService,
     decrypt_file,
     discover_source_dbs,
@@ -61,6 +62,7 @@ def _tiny_db(tmp_path: Path, name: str) -> Path:
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
     con.execute("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")
+    con.execute("CREATE TABLE Msg_demo (id INTEGER PRIMARY KEY, message_content BLOB)")
     con.commit()
     con.close()
     return db
@@ -103,12 +105,13 @@ def test_service_run_incremental_and_force(tmp_path: Path) -> None:
     assert report3.decrypted == 1
 
 
-def test_wrong_key_yields_garbage(tmp_path: Path) -> None:
+def test_wrong_key_is_rejected_and_leaves_no_output(tmp_path: Path) -> None:
     src_db = _tiny_db(tmp_path, "plain.db")
     enc = tmp_path / "enc.db"
     enc.write_bytes(encrypt_pages(_pages_of(src_db)))
 
     out = tmp_path / "out.db"
-    decrypt_file(enc, out, bytes(32))  # wrong master key; length-preserving write succeeds
-    with pytest.raises(Exception):
-        smoke_test(out)
+    with pytest.raises(DecryptError):
+        decrypt_file(enc, out, bytes(32))
+    assert not out.exists()
+    assert not list(tmp_path.glob(".dec-*.tmp"))

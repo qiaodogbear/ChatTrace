@@ -8,11 +8,20 @@ with the leading 16 magic bytes and trailing 80-byte reserve written through ver
 
 Output mirrors the source layout so query layers treat it like a normal db_storage tree:
     <account>/decrypted/<subdir>/<name>.db   (subdir ∈ contact|session|message|…)
-Incremental: a target whose size equals the source and whose mtime is not older is skipped.
+
+Hardening (local fork of ChatTrace 0.5.1):
+- decrypt to a temp file, validate it with SQLite ``PRAGMA quick_check`` (+ schema and
+  ``Msg_*`` presence for message shards), and only then ``os.replace`` onto the final
+  path; a failed validation never leaves a bad output behind;
+- a sidecar manifest ``<name>.db.meta.json`` stores the key fingerprint and the source's
+  size + mtime_ns; incremental freshness is judged from that manifest, not raw mtimes;
+- non-empty ``-wal`` side files are reported as ``wal_pending`` (never merged).
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
+import json
 import os
 import re
 import sqlite3
@@ -23,10 +32,16 @@ from typing import Callable, Iterator
 
 from Cryptodome.Cipher import AES
 
+from .. import __version__
+from ..config import sqlite_ro_uri
+
 PAGE = 4096
 RESERVE = 80
 SQLITE_MAGIC = b"SQLite format 3\x00"
 PBKDF2_ITERATIONS = 256000
+MANIFEST_SCHEMA = 1
+MANIFEST_SUFFIX = ".meta.json"
+_KEY_FP_LABEL = b"chattrace-key-fp-v1"
 
 ProgressCallback = Callable[[str, str, str], None]  # (phase, db_name, detail)
 
@@ -60,8 +75,6 @@ def discover_source_dbs(db_storage: Path) -> list[Path]:
     found = [p for p in db_storage.rglob("*.db") if p.is_file()]
     if not found:
         raise DecryptError(f"no .db files under {db_storage}")
-    # Drop in-progress / temp files (e.g. -wal/-journal are non-.db; some variants name
-    # hot copies *.db.tmp).
     found = [p for p in found if not p.name.endswith(".tmp")]
     return sorted(found, key=_sort_key)
 
@@ -79,8 +92,57 @@ def _decrypt_page(page: bytes, key: bytes) -> bytes:
     return AES.new(key, AES.MODE_CBC, iv).decrypt(page[:-RESERVE])
 
 
+def key_fingerprint(master_key: bytes) -> str:
+    """Stable, non-reversible tag for a master key (never stores the key itself)."""
+    return hmac.new(_KEY_FP_LABEL, bytes(master_key), hashlib.sha256).hexdigest()[:16]
+
+
+def manifest_path_for(dst: Path) -> Path:
+    return dst.with_name(dst.name + MANIFEST_SUFFIX)
+
+
+def _source_stamp(src: Path) -> tuple[int, int]:
+    st = src.stat()
+    return int(st.st_size), int(st.st_mtime_ns)
+
+
+def _write_manifest(src: Path, dst: Path, master_key: bytes) -> None:
+    size, mtime_ns = _source_stamp(src)
+    payload = {
+        "schema": MANIFEST_SCHEMA,
+        "key_fp": key_fingerprint(master_key),
+        "source_size": size,
+        "source_mtime_ns": mtime_ns,
+        "decryptor_version": __version__,
+        "verified": True,
+    }
+    target = manifest_path_for(dst)
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".meta-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, target)
+    finally:
+        if Path(tmp).exists():
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _read_manifest(dst: Path) -> dict | None:
+    try:
+        payload = json.loads(manifest_path_for(dst).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def decrypt_file(src: Path, dst: Path, master_key: bytes) -> None:
-    """Stream-decrypt src into dst (atomic replace). Length-preserving."""
+    """Stream-decrypt src into tmp, validate it, then atomically replace dst.
+
+    On any failure the tmp file is removed and a pre-existing dst is left untouched.
+    """
     key = enc_key_for(src, master_key)
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=str(dst.parent), prefix=".dec-", suffix=".tmp")
@@ -102,6 +164,8 @@ def decrypt_file(src: Path, dst: Path, master_key: bytes) -> None:
                     raise DecryptError(f"truncated page in {src}")
                 f_out.write(_decrypt_page(page, key))
                 f_out.write(page[-RESERVE:])
+        # Validate BEFORE publishing: bad-key output must never replace a good dst.
+        smoke_test(Path(tmp_path))
         os.replace(tmp_path, dst)
     except BaseException:
         try:
@@ -109,26 +173,50 @@ def decrypt_file(src: Path, dst: Path, master_key: bytes) -> None:
         except OSError:
             pass
         raise
+    _write_manifest(src, dst, master_key)
 
 
 def smoke_test(db_path: Path) -> int:
-    """Return sqlite_master object count; raise DecryptError when not a valid DB."""
+    """Validate a decrypted SQLite DB and return its sqlite_master object count.
+
+    Raises DecryptError when quick_check is not ``ok``, the schema is empty, or a
+    message shard has no ``Msg_*`` table (typical of wrong-key plaintext).
+    """
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        try:
-            row = con.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
-            return int(row[0]) if row else 0
-        finally:
-            con.close()
+        con = sqlite3.connect(sqlite_ro_uri(db_path), uri=True)
+        # corrupted/wrong-key pages can hold arbitrary bytes in error strings
+        con.text_factory = lambda b: b.decode("utf-8", "replace")
     except sqlite3.Error as exc:
         raise DecryptError(f"decrypted DB failed smoke test: {db_path.name}: {exc}") from exc
+    try:
+        try:
+            check = con.execute("PRAGMA quick_check").fetchone()
+            if not check or str(check[0]).strip().lower() != "ok":
+                raise DecryptError(
+                    f"decrypted DB failed quick_check: {db_path.name}: {check[0] if check else 'no result'}"
+                )
+            row = con.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+            count = int(row[0]) if row else 0
+            if count <= 0:
+                raise DecryptError(f"decrypted DB has an empty schema: {db_path.name}")
+            if db_path.parent.name == "message":
+                has_msg = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name LIKE 'Msg_%' LIMIT 1"
+                ).fetchone()
+                if not has_msg:
+                    raise DecryptError(f"message DB has no Msg_* table: {db_path.name}")
+        except sqlite3.Error as exc:
+            raise DecryptError(f"decrypted DB failed smoke test: {db_path.name}: {exc}") from exc
+        return count
+    finally:
+        con.close()
 
 
 @dataclass(frozen=True)
 class DecryptPlanItem:
     src: Path
     dst: Path
-    stale: bool          # True when dst is missing or older/shorter than src
+    stale: bool          # True when dst is missing/invalid or no longer matches source+key
     size: int
 
 
@@ -146,7 +234,12 @@ class DecryptReport:
         return not self.failed and self.discovered > 0
 
 
-def plan_decrypt(src_dbs: list[Path], db_storage_root: Path, out_db_storage: Path) -> list[DecryptPlanItem]:
+def plan_decrypt(
+    src_dbs: list[Path],
+    db_storage_root: Path,
+    out_db_storage: Path,
+    key_fp: str | None = None,
+) -> list[DecryptPlanItem]:
     items: list[DecryptPlanItem] = []
     root = Path(db_storage_root)
     for src in src_dbs:
@@ -154,13 +247,20 @@ def plan_decrypt(src_dbs: list[Path], db_storage_root: Path, out_db_storage: Pat
         stale = True
         try:
             if dst.exists() and dst.stat().st_size == src.stat().st_size:
-                if dst.stat().st_mtime >= src.stat().st_mtime:
+                size, mtime_ns = _source_stamp(src)
+                man = _read_manifest(dst)
+                if (
+                    man is not None
+                    and man.get("schema") == MANIFEST_SCHEMA
+                    and man.get("verified") is True
+                    and man.get("source_size") == size
+                    and man.get("source_mtime_ns") == mtime_ns
+                    and (key_fp is None or man.get("key_fp") == key_fp)
+                ):
                     stale = False
         except OSError:
             stale = True
-        items.append(
-            DecryptPlanItem(src=src, dst=dst, stale=stale, size=src.stat().st_size)
-        )
+        items.append(DecryptPlanItem(src=src, dst=dst, stale=stale, size=src.stat().st_size))
     return items
 
 
@@ -170,6 +270,19 @@ def _db_storage_root_of(db_path: Path) -> Path:
         if parent.name == "db_storage":
             return parent
     return db_path.parent.parent  # fallback: keep two levels under caller root
+
+
+def wal_pending(sources: list[Path]) -> list[str]:
+    """Names of source DBs with a non-empty ``-wal`` beside them (not merged)."""
+    out: list[str] = []
+    for src in sources:
+        wal = src.with_name(src.name + "-wal")
+        try:
+            if wal.is_file() and wal.stat().st_size > 0:
+                out.append(src.name)
+        except OSError:
+            pass
+    return out
 
 
 class DecryptService:
@@ -183,15 +296,22 @@ class DecryptService:
     def source_dbs(self) -> list[Path]:
         return discover_source_dbs(self.db_storage)
 
+    def _key_fp(self) -> str | None:
+        return key_fingerprint(self.master_key) if self.master_key else None
+
     def status(self) -> dict:
-        """Per-DB readiness snapshot for UI (no key required)."""
+        """Per-DB readiness snapshot for UI (no key required).
+
+        Without a key only manifest-verified outputs whose source stamp still matches are
+        reported ready; key_fp is compared whenever the service was given a master key.
+        """
         rows: list[dict] = []
         try:
             sources = self.source_dbs()
         except DecryptError:
-            return {"dbs": [], "ready": 0, "total": 0, "error": "db_storage missing"}
+            return {"dbs": [], "ready": 0, "total": 0, "error": "db_storage missing", "wal_pending": []}
         ready = 0
-        for item in plan_decrypt(sources, self.db_storage, self.out_db_storage):
+        for item in plan_decrypt(sources, self.db_storage, self.out_db_storage, key_fp=self._key_fp()):
             rows.append(
                 {
                     "name": str(item.src.relative_to(self.db_storage)).replace("\\", "/"),
@@ -200,7 +320,7 @@ class DecryptService:
                 }
             )
             ready += 0 if item.stale else 1
-        return {"dbs": rows, "ready": ready, "total": len(rows)}
+        return {"dbs": rows, "ready": ready, "total": len(rows), "wal_pending": wal_pending(sources)}
 
     def run(
         self,
@@ -212,7 +332,7 @@ class DecryptService:
         out_root.mkdir(parents=True, exist_ok=True)
         report = DecryptReport(account_id=self.out_db_storage.parent.parent.name, out_root=out_root)
         report.discovered = len(sources)
-        plan = plan_decrypt(sources, self.db_storage, out_root)
+        plan = plan_decrypt(sources, self.db_storage, out_root, key_fp=self._key_fp())
         for item in plan:
             name = str(item.src.relative_to(self.db_storage)).replace("\\", "/")
             if incremental and not item.stale:
@@ -224,7 +344,6 @@ class DecryptService:
                 progress("decrypt", name, "")
             try:
                 decrypt_file(item.src, item.dst, self.master_key)
-                smoke_test(item.dst)
                 report.decrypted += 1
                 if progress:
                     progress("ok", name, f"{item.size / 1e6:.1f}MB")
