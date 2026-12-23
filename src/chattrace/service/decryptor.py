@@ -105,6 +105,14 @@ def _source_stamp(src: Path) -> tuple[int, int]:
     return int(st.st_size), int(st.st_mtime_ns)
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _manifest_payload(master_key: bytes, stamp: tuple[int, int]) -> dict:
     size, mtime_ns = stamp
     return {
@@ -177,7 +185,12 @@ def decrypt_file(src: Path, dst: Path, master_key: bytes) -> None:
         smoke_test(tmp)
         if _source_stamp(src) != stamp_before:
             raise DecryptError(f"source changed while validating: {src.name}")
-        manifest_tmp = _write_json_tmp(dst.parent, ".meta-", _manifest_payload(master_key, stamp_before))
+        tmp_st = tmp.stat()
+        payload = _manifest_payload(master_key, stamp_before)
+        payload["dst_sha256"] = _sha256_file(tmp)
+        payload["dst_size"] = int(tmp_st.st_size)
+        payload["dst_mtime_ns"] = int(tmp_st.st_mtime_ns)
+        manifest_tmp = _write_json_tmp(dst.parent, ".meta-", payload)
         os.replace(tmp_path, dst)
         try:
             os.replace(manifest_tmp, manifest_path_for(dst))
@@ -190,6 +203,24 @@ def decrypt_file(src: Path, dst: Path, master_key: bytes) -> None:
                 pass
             raise
         manifest_tmp = None
+        # Some filesystems may not preserve the temp file's mtime across os.replace;
+        # if dst's actual stamp differs from what the manifest recorded, republish the
+        # manifest with the real values (a failure here only means the next status will
+        # classify the output as stale and re-decrypt — never a false "fresh").
+        try:
+            dst_st = dst.stat()
+            if int(dst_st.st_mtime_ns) != payload["dst_mtime_ns"] or int(dst_st.st_size) != payload["dst_size"]:
+                payload["dst_mtime_ns"] = int(dst_st.st_mtime_ns)
+                payload["dst_size"] = int(dst_st.st_size)
+                manifest_tmp = _write_json_tmp(dst.parent, ".meta-", payload)
+                os.replace(manifest_tmp, manifest_path_for(dst))
+                manifest_tmp = None
+        except OSError:
+            if manifest_tmp is not None:
+                try:
+                    os.unlink(manifest_tmp)
+                except OSError:
+                    pass
     except BaseException:
         for leftover in (tmp_path, manifest_tmp):
             if leftover is None:
@@ -279,14 +310,19 @@ def plan_decrypt(
             continue
         stale = True
         try:
-            if dst.exists() and dst.stat().st_size == size:
+            if dst.exists():
+                dst_stat = dst.stat()
                 man = _read_manifest(dst)
                 if (
-                    man is not None
+                    dst_stat.st_size == size
+                    and man is not None
                     and man.get("schema") == MANIFEST_SCHEMA
                     and man.get("verified") is True
                     and man.get("source_size") == size
                     and man.get("source_mtime_ns") == mtime_ns
+                    and man.get("dst_size") == int(dst_stat.st_size)
+                    and man.get("dst_mtime_ns") == int(dst_stat.st_mtime_ns)
+                    and isinstance(man.get("dst_sha256"), str) and len(man["dst_sha256"]) == 64
                     and man.get("decryptor_version") == __version__
                     and (key_fp is None or man.get("key_fp") == key_fp)
                 ):
@@ -359,8 +395,17 @@ class DecryptService:
         self,
         progress: ProgressCallback | None = None,
         incremental: bool = True,
+        verify_key: bool = True,
     ) -> DecryptReport:
         sources = self.source_dbs()
+        if verify_key:
+            account_db = self.db_storage / "message" / "message_0.db"
+            if account_db.is_file():
+                from ..keyagent.verify import test_key_against_db
+
+                ok, detail = test_key_against_db(self.master_key, account_db)
+                if not ok:
+                    raise DecryptError(f"master key does not validate against {account_db.name}: {detail}")
         out_root = self.out_db_storage
         out_root.mkdir(parents=True, exist_ok=True)
         report = DecryptReport(account_id=self.out_db_storage.parent.parent.name, out_root=out_root)
@@ -387,11 +432,18 @@ class DecryptService:
         return report
 
     def verify(self) -> bool:
-        """Re-smoke-test every currently ready output DB."""
+        """Deep-verify every output DB: quick_check plus manifest sha256 match."""
         ok_all = True
         for db in sorted(self.out_db_storage.rglob("*.db")):
             try:
                 smoke_test(db)
-            except DecryptError:
+                man = _read_manifest(db)
+                if man is None or man.get("verified") is not True:
+                    ok_all = False
+                    continue
+                expected = man.get("dst_sha256")
+                if isinstance(expected, str) and expected and _sha256_file(db) != expected:
+                    ok_all = False
+            except (DecryptError, OSError):
                 ok_all = False
         return ok_all

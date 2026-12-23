@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import __version__, config
 from .config import (
+    ERR_DECRYPT_FAILED,
     ERR_OK,
     KeyagentError,
     account_decrypted_dir,
@@ -395,21 +396,21 @@ def cmd_data_decrypt(args) -> int:
     ok, detail = test_key_against_db(info.password, account.message_db)
     if not ok:
         print(f"error: stored key does not validate against {account.message_db.name}: {detail}", file=sys.stderr)
-        return 10
+        return ERR_DECRYPT_FAILED
     try:
         for name in svc.status().get("wal_pending") or []:
             print(f"warning: {name}-wal is non-empty — un-checkpointed messages may be missing; "
                   f"exit WeChat normally (tray) before decrypting", file=sys.stderr)
-        report = svc.run(progress=progress, incremental=not args.force)
+        report = svc.run(progress=progress, incremental=not args.force, verify_key=False)  # already verified above
     except (DecryptError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 10
+        return ERR_DECRYPT_FAILED
     print(f"\nresult: {report.decrypted} decrypted, {report.skipped} fresh, "
           f"{len(report.failed)} failed of {report.discovered} DBs -> {out}")
     if report.failed:
         for name, detail in report.failed:
             print(f"  failed {name}: {detail}", file=sys.stderr)
-        return 10
+        return ERR_DECRYPT_FAILED
     return ERR_OK
 
 
@@ -433,9 +434,9 @@ def _ensure_decrypted(account: Account, out_root: str | None, quiet: bool = Fals
         for name in wal:
             print(f"warning: {name}-wal is non-empty — un-checkpointed messages may be missing", file=sys.stderr)
     if status.get("error"):
-        raise KeyagentError(10, f"cannot read account databases: {status['error']}")
+        raise KeyagentError(ERR_DECRYPT_FAILED, f"cannot read account databases: {status['error']}")
     if status["total"] <= 0:
-        raise KeyagentError(10, f"no source databases found under {account.account_dir / 'db_storage'}")
+        raise KeyagentError(ERR_DECRYPT_FAILED, f"no source databases found under {account.account_dir / 'db_storage'}")
     if status["ready"] >= status["total"]:
         return out
     if info is None:
@@ -443,13 +444,13 @@ def _ensure_decrypted(account: Account, out_root: str | None, quiet: bool = Fals
         _loaded_key_for(account)
     ok, detail = test_key_against_db(info.password, account.message_db)
     if not ok:
-        raise KeyagentError(10, f"stored key does not validate against {account.message_db.name}: {detail}")
+        raise KeyagentError(ERR_DECRYPT_FAILED, f"stored key does not validate against {account.message_db.name}: {detail}")
     try:
-        report = svc.run(progress=None if quiet else (lambda phase, name, detail: None))
+        report = svc.run(progress=None if quiet else (lambda phase, name, detail: None), verify_key=False)  # already verified above
     except (DecryptError, OSError) as exc:
-        raise KeyagentError(10, f"decrypt failed: {exc}") from exc
+        raise KeyagentError(ERR_DECRYPT_FAILED, f"decrypt failed: {exc}") from exc
     if report.failed:
-        raise KeyagentError(10, f"{len(report.failed)} DB(s) failed to decrypt: "
+        raise KeyagentError(ERR_DECRYPT_FAILED, f"{len(report.failed)} DB(s) failed to decrypt: "
                                 f"{', '.join(n for n, _ in report.failed[:5])}")
     return out
 
@@ -567,7 +568,7 @@ def cmd_export(args) -> int:
             include_media=args.media, media=media_svc, since=since,
         )
     except Exception as exc:
-        raise KeyagentError(10, f"export failed: {exc}") from exc
+        raise KeyagentError(ERR_DECRYPT_FAILED, f"export failed: {exc}") from exc
     print()
     print(f"exported {outcome.message_count} messages -> {outcome.output_path}")
     if args.media and args.format == "html":

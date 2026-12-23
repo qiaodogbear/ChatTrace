@@ -22,6 +22,7 @@ ERR_FRIDA = 6                # frida missing / unusable
 ERR_CLEANUP = 7              # failed to clean up spawned instance
 ERR_ACCOUNT = 8              # account dir / db not found or ambiguous
 ERR_KEY_STORE = 9            # keystore read/write failure
+ERR_DECRYPT_FAILED = 10      # decrypt / export / stored-key validation failure
 
 
 class KeyagentError(RuntimeError):

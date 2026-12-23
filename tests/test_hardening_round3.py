@@ -120,7 +120,7 @@ def test_manifest_write_failure_keeps_old_output(tmp_path, monkeypatch):
     account = _make_account(tmp_path)
     out = tmp_path / "out"
     svc = DecryptService(account.account_dir / "db_storage", MASTER, out)
-    assert svc.run().decrypted == 1
+    assert svc.run(verify_key=False).decrypted == 1
     dst = out / "message" / "message_0.db"
     old_bytes = dst.read_bytes()
     mp = manifest_path_for(dst)
@@ -132,7 +132,7 @@ def test_manifest_write_failure_keeps_old_output(tmp_path, monkeypatch):
         raise OSError(28, "simulated disk full")
 
     monkeypatch.setattr(decryptor, "_write_json_tmp", boom)
-    rep = svc.run()
+    rep = svc.run(verify_key=False)
     assert rep.decrypted == 0 and rep.failed
     assert dst.read_bytes() == old_bytes
     assert mp.read_text(encoding="utf-8") == old_manifest
@@ -153,11 +153,11 @@ def test_source_change_during_validation_fails_without_publish(tmp_path, monkeyp
         return real_smoke(p)
 
     monkeypatch.setattr(decryptor, "smoke_test", smoke_and_touch)
-    rep = svc.run()
+    rep = svc.run(verify_key=False)
     assert rep.decrypted == 0 and rep.failed
     assert not (out / "message" / "message_0.db").exists()
     monkeypatch.setattr(decryptor, "smoke_test", real_smoke)
-    rep2 = svc.run()
+    rep2 = svc.run(verify_key=False)
     assert rep2.decrypted == 1 and not rep2.failed
 
 
@@ -165,7 +165,7 @@ def test_manifest_field_tampering_marks_stale(tmp_path):
     account = _make_account(tmp_path)
     out = tmp_path / "out"
     svc = DecryptService(account.account_dir / "db_storage", MASTER, out)
-    assert svc.run().decrypted == 1
+    assert svc.run(verify_key=False).decrypted == 1
     dst = out / "message" / "message_0.db"
     mp = manifest_path_for(dst)
     original = json.loads(mp.read_text(encoding="utf-8"))
@@ -191,7 +191,7 @@ def test_dst_size_mismatch_marks_stale(tmp_path):
     account = _make_account(tmp_path)
     out = tmp_path / "out"
     svc = DecryptService(account.account_dir / "db_storage", MASTER, out)
-    svc.run()
+    svc.run(verify_key=False)
     dst = out / "message" / "message_0.db"
     dst.write_bytes(dst.read_bytes() + b"\x00")
     assert svc.status()["ready"] == 0
@@ -423,7 +423,7 @@ def test_db_for_account_requires_fresh_manifest(tmp_path, monkeypatch):
     out = config.account_decrypted_dir(account.account_id)
     assert server._db_for_account(account) is None
     svc = DecryptService(account.account_dir / "db_storage", MASTER, out)
-    assert svc.run().decrypted == 1
+    assert svc.run(verify_key=False).decrypted == 1
     assert server._db_for_account(account) is not None
     manifest_path_for(out / "message" / "message_0.db").unlink()
     assert server._db_for_account(account) is None
@@ -443,7 +443,7 @@ def test_run_continues_after_unexpected_exception(tmp_path, monkeypatch):
             raise RuntimeError("boom")
         return real_decrypt(src, dst, key)
     monkeypatch.setattr(decryptor, "decrypt_file", flaky)
-    rep = svc.run()
+    rep = svc.run(verify_key=False)
     assert len(rep.failed) == 1 and rep.decrypted == 1
 
 
@@ -514,6 +514,106 @@ def test_webui_db_for_account_rejects_key_mismatch(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "la"))
     account = _make_account(tmp_path)
     out = config.account_decrypted_dir(account.account_id)
-    assert DecryptService(account.account_dir / "db_storage", MASTER, out).run().decrypted == 1
+    assert DecryptService(account.account_dir / "db_storage", MASTER, out).run(verify_key=False).decrypted == 1
     monkeypatch.setattr(server.keystore, "load_key", lambda *a, **k: _key(WRONG))
     assert server._db_for_account(account) is None
+
+
+def test_run_verifies_key_by_default(tmp_path, monkeypatch):
+    import chattrace.keyagent.verify as verify_mod
+    account = _make_account(tmp_path)
+    svc = DecryptService(account.account_dir / "db_storage", MASTER, tmp_path / "out")
+    monkeypatch.setattr(verify_mod, "test_key_against_db", lambda pw, db: (False, "HMAC mismatch"))
+    with pytest.raises(DecryptError) as ei:
+        svc.run()
+    assert "does not validate" in str(ei.value)
+    monkeypatch.setattr(verify_mod, "test_key_against_db", lambda pw, db: (True, "ok"))
+    rep = svc.run()
+    assert rep.decrypted == 1
+
+
+def test_manifest_records_dst_hash_and_tamper_detected(tmp_path):
+    account = _make_account(tmp_path)
+    out = tmp_path / "out"
+    svc = DecryptService(account.account_dir / "db_storage", MASTER, out)
+    rep = svc.run(verify_key=False)
+    assert rep.decrypted == 1
+    dst = out / "message" / "message_0.db"
+    man = json.loads(manifest_path_for(dst).read_text(encoding="utf-8"))
+    assert man["dst_sha256"] == hashlib.sha256(dst.read_bytes()).hexdigest()
+    assert man["dst_size"] == dst.stat().st_size
+    assert man["dst_mtime_ns"] == dst.stat().st_mtime_ns
+    assert svc.verify() is True
+    old_atime, old_mtime = dst.stat().st_atime_ns, dst.stat().st_mtime_ns
+    data = bytearray(dst.read_bytes())
+    data[5000] ^= 0xFF
+    dst.write_bytes(bytes(data))
+    os.utime(dst, ns=(old_atime, old_mtime))
+    assert svc.status()["ready"] == 1
+    try:
+        smoke_test(dst)
+        smoke_ok = True
+    except DecryptError:
+        smoke_ok = False
+    assert smoke_ok is True
+    assert svc.verify() is False
+
+
+def test_webui_decrypt_logs_wal_warning(tmp_path, monkeypatch):
+    from chattrace.keyagent import verify as verify_mod
+    from chattrace.webui import server
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "la"))
+    account = _make_account(tmp_path)
+    msg = account.account_dir / "db_storage" / "message" / "message_0.db"
+    (msg.with_name("message_0.db-wal")).write_bytes(b"wal")
+    monkeypatch.setattr(server.keystore, "load_key", lambda *a, **k: _key(MASTER))
+    monkeypatch.setattr(verify_mod, "test_key_against_db", lambda pw, db: (True, "ok"))
+    captured = {}
+    def fake_start(kind, title, fn):
+        task = server.Task(kind, title)
+        try:
+            task.result = fn(task)
+            task.status = "done"
+        except Exception as exc:
+            captured["error"] = str(exc)
+            task.status = "failed"
+        captured["task"] = task
+        return task.id
+    monkeypatch.setattr(server.TASKS, "start", fake_start)
+    handler = object.__new__(server.ChatTraceHandler)
+    handler._require_account = lambda: account
+    out = handler._api_decrypt({})
+    assert "task_id" in out
+    msgs = [e["msg"] for e in captured["task"].log]
+    assert any("-wal 非空" in m for m in msgs), msgs
+    assert captured["task"].status == "done", captured.get("error")
+
+
+def test_db_for_account_cache_hits_and_invalidates(tmp_path, monkeypatch):
+    from chattrace import config
+    from chattrace.webui import server
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "la"))
+    server._DB_CACHE.clear()
+    account = _make_account(tmp_path)
+    out = config.account_decrypted_dir(account.account_id)
+    assert server._db_for_account(account) is None
+    DecryptService(account.account_dir / "db_storage", MASTER, out).run(verify_key=False)
+    calls = {"n": 0}
+    real = server._db_for_account_uncached
+    def counting(*a, **k):
+        calls["n"] += 1
+        return real(*a, **k)
+    monkeypatch.setattr(server, "_db_for_account_uncached", counting)
+    assert server._db_for_account(account) is not None
+    assert calls["n"] == 1
+    assert server._db_for_account(account) is not None
+    assert calls["n"] == 1
+    manifest_path_for(out / "message" / "message_0.db").unlink()
+    assert server._db_for_account(account) is None
+    assert calls["n"] == 2
+    server._DB_CACHE.clear()
+
+
+def test_decrypt_failed_constant_is_ten():
+    from chattrace.config import ERR_DECRYPT_FAILED
+    assert ERR_DECRYPT_FAILED == 10

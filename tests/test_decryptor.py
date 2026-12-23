@@ -92,16 +92,16 @@ def test_service_run_incremental_and_force(tmp_path: Path) -> None:
 
     out_root = tmp_path / "decrypted"
     svc = DecryptService(db_storage.parent, MASTER, out_root)
-    report = svc.run()
+    report = svc.run(verify_key=False)
     assert report.decrypted == 1 and not report.failed
     assert smoke_test(out_root / "message" / "message_0.db") >= 1
 
     # incremental second run skips fresh outputs
-    report2 = svc.run()
+    report2 = svc.run(verify_key=False)
     assert report2.decrypted == 0 and report2.skipped == 1
 
     # forcing re-decrypts
-    report3 = svc.run(incremental=False)
+    report3 = svc.run(incremental=False, verify_key=False)
     assert report3.decrypted == 1
 
 

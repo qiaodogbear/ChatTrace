@@ -201,9 +201,34 @@ def account_decrypt_state(account: Account | None) -> dict:
         return {"dbs": [], "ready": 0, "total": 0, "error": str(exc)}
 
 
-def _db_for_account(account: Account) -> DatabaseService | None:
-    """Return the read-only DB service only when every output is manifest-fresh."""
-    out = config.account_decrypted_dir(account.account_id)
+_DB_CACHE: dict[str, tuple[tuple, DatabaseService | None]] = {}
+
+
+def _db_cache_signature(account: Account, out: Path) -> tuple:
+    """Cheap signature: every *.db / manifest / -wal file's size+mtime_ns plus the key tag."""
+    key_tag = ""
+    try:
+        key_tag = keystore.load_key(account.account_id).fingerprint
+    except Exception:
+        key_tag = ""
+    stamps: list[tuple[str, int, int]] = []
+    for base in (account.account_dir / "db_storage", out):
+        if not base.is_dir():
+            continue
+        try:
+            for p in base.rglob("*"):
+                if p.is_file() and (p.suffix in (".db", ".json") or p.name.endswith(".meta.json") or p.name.endswith("-wal")):
+                    try:
+                        st = p.stat()
+                        stamps.append((str(p), int(st.st_size), int(st.st_mtime_ns)))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return (key_tag, tuple(sorted(stamps)))
+
+
+def _db_for_account_uncached(account: Account, out: Path) -> DatabaseService | None:
     if not any(out.rglob("*.db")):
         return None
     key = b""
@@ -218,6 +243,32 @@ def _db_for_account(account: Account) -> DatabaseService | None:
     if status.get("error") or status["total"] <= 0 or status["ready"] < status["total"]:
         return None
     return DatabaseService(account.account_id, out)
+
+
+def _db_for_account(account: Account) -> DatabaseService | None:
+    """Return the read-only DB service only when every output is manifest-fresh.
+
+    The status check is cached against a cheap signature (source/output/manifest/key
+    stamps); any change to those files or the stored key invalidates the entry.
+    """
+    out = config.account_decrypted_dir(account.account_id)
+    if not any(out.rglob("*.db")):
+        return None
+    sig = _db_cache_signature(account, out)
+    cache_key = str(out)
+    cached = _DB_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    db = _db_for_account_uncached(account, out)
+    _DB_CACHE[cache_key] = (sig, db)
+    return db
+
+
+def wal_warning_lines(status: dict) -> list[str]:
+    return [
+        f"⚠ {name}-wal 非空：未 checkpoint 的消息可能缺失，建议先托盘退出微信"
+        for name in (status.get("wal_pending") or [])
+    ]
 
 
 _MEDIA_SVC_CACHE: dict[str, MediaService] = {}
@@ -732,8 +783,8 @@ class ChatTraceHandler(BaseHTTPRequestHandler):
             info = keystore.load_key(account.account_id)
             out = config.account_decrypted_dir(account.account_id)
             svc = DecryptService(account.account_dir / "db_storage", info.password, out)
-            for name in svc.status().get("wal_pending") or []:
-                task.add_log(f"⚠ {name}-wal 非空：未 checkpoint 的消息可能缺失，建议先托盘退出微信")
+            for line in wal_warning_lines(svc.status()):
+                task.add_log(line)
             try:
                 from ..keyagent.verify import test_key_against_db
 

@@ -81,13 +81,13 @@ def test_wrong_key_run_leaves_no_output_and_never_skips_second_time(tmp_path):
     root, src = make_account(tmp_path)
     out = tmp_path / "decrypted"
     svc = DecryptService(root, WRONG, out)
-    rep = svc.run()
+    rep = svc.run(verify_key=False)
     assert rep.decrypted == 0 and rep.skipped == 0 and rep.failed
     assert not (out / "message" / "message_0.db").exists()
     assert not manifest_path_for(out / "message" / "message_0.db").exists()
     status = svc.status()
     assert status["ready"] == 0 and status["total"] == 1
-    rep2 = svc.run()
+    rep2 = svc.run(verify_key=False)
     assert rep2.decrypted == 0 and rep2.skipped == 0 and rep2.failed
 
 
@@ -95,7 +95,7 @@ def test_good_key_writes_manifest_and_skips_fresh(tmp_path):
     root, src = make_account(tmp_path)
     out = tmp_path / "decrypted"
     svc = DecryptService(root, MASTER, out)
-    rep = svc.run()
+    rep = svc.run(verify_key=False)
     assert rep.decrypted == 1 and not rep.failed
     dst = out / "message" / "message_0.db"
     assert dst.is_file()
@@ -109,11 +109,11 @@ def test_good_key_writes_manifest_and_skips_fresh(tmp_path):
     con = sqlite3.connect(dst)
     assert con.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 2
     con.close()
-    rep2 = svc.run()
+    rep2 = svc.run(verify_key=False)
     assert rep2.decrypted == 0 and rep2.skipped == 1
     svc_wrong = DecryptService(root, WRONG, out)
     assert svc_wrong.status()["ready"] == 0
-    rep_wrong = svc_wrong.run()
+    rep_wrong = svc_wrong.run(verify_key=False)
     assert rep_wrong.decrypted == 0 and rep_wrong.failed
     assert dst.is_file() and json.loads(manifest_path_for(dst).read_text(encoding="utf-8"))["key_fp"] == key_fingerprint(MASTER)
 
@@ -122,18 +122,18 @@ def test_missing_manifest_marks_output_stale(tmp_path):
     root, src = make_account(tmp_path)
     out = tmp_path / "decrypted"
     svc = DecryptService(root, MASTER, out)
-    assert svc.run().decrypted == 1
+    assert svc.run(verify_key=False).decrypted == 1
     dst = out / "message" / "message_0.db"
     manifest_path_for(dst).unlink()
     assert svc.status()["ready"] == 0
-    assert svc.run().decrypted == 1
+    assert svc.run(verify_key=False).decrypted == 1
 
 
 def test_source_change_and_wrong_key_status(tmp_path):
     root, src = make_account(tmp_path)
     out = tmp_path / "decrypted"
     svc = DecryptService(root, MASTER, out)
-    svc.run()
+    svc.run(verify_key=False)
     assert DecryptService(root, WRONG, out).status()["ready"] == 0
     assert DecryptService(root, b"", out).status()["ready"] == 1
     import os
@@ -161,16 +161,16 @@ def test_failed_run_keeps_old_good_output_and_good_key_heals(tmp_path):
     root, src = make_account(tmp_path)
     out = tmp_path / "decrypted"
     svc = DecryptService(root, MASTER, out)
-    svc.run()
+    svc.run(verify_key=False)
     dst = out / "message" / "message_0.db"
     old_bytes = dst.read_bytes()
     dst.write_bytes(b"corrupt")
     manifest_path_for(dst).unlink()
     assert svc.status()["ready"] == 0
-    rep_wrong = DecryptService(root, WRONG, out).run()
+    rep_wrong = DecryptService(root, WRONG, out).run(verify_key=False)
     assert rep_wrong.decrypted == 0 and rep_wrong.failed
     assert dst.read_bytes() == b"corrupt"
-    assert svc.run().decrypted == 1
+    assert svc.run(verify_key=False).decrypted == 1
     assert dst.read_bytes() == old_bytes
 
 
